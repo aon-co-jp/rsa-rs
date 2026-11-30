@@ -44,7 +44,7 @@
 * 修正の時期は約束できません。確認できた不具合は、README の「限界」と STATUS.md に正直に記録します。
 
 ### 7. 上流との関係
-* 上流の `rsa` に修正版が出たら、そちらへ戻すことを検討する。戻すまでの**つなぎ**である。
+* 上流の `rsa` に修正版が出ても戻さない。攻撃面を小さくした恒久的な実装として、こちらを保守する(理由は下の「なぜ作ったか」)。
 * 上流には 0.10.0 正式版がある(2026-11-19 時点)。互換層は `0.10.0-rc.18` を名乗り、正式版との互換は**未検証**。依存元が新しい版を要求したら、版を上げて再検証する。
 
 ### 8. API の方針(このリポジトリの外の決まり)
@@ -94,7 +94,7 @@ This file lists the **promises and rules** for `rsa-rs`. How it works and how to
 * We cannot promise a fix date. Confirmed problems are written honestly in the README limits and in STATUS.md.
 
 ### 7. Relationship with upstream
-* If a fixed `rsa` is released upstream, we will think about going back to it. This repo is a **bridge**, not a goal.
+* Even if upstream ships a fixed `rsa`, we stay with this code and keep maintaining it, because it is designed with a smaller attack surface (see "Why this exists" below).
 * Upstream has `rsa` 0.10.0 final (as of 2026-11-19). Our compat layer says `0.10.0-rc.18`, and compatibility with the final release is **unverified**. If a dependent project asks for a newer version, we bump it and test again.
 
 ### 8. API policy (rules that reach beyond this repo)
@@ -134,7 +134,7 @@ This file lists the **promises and rules** for `rsa-rs`. How it works and how to
 - そこで、それらが**実際に呼ぶ部分だけ**を RFC 8017 に沿って自前で実装し、`[patch.crates-io]` で本物と差し替えた(`compat-0.9` / `compat-0.10`)。弱点の入口になる PKCS#1 v1.5 の暗号化・復号はわざと作らない。秘密鍵の計算は毎回ブラインディングし、結果も検算する。
 - 正しさは OpenSSL の既知回答、`ssh-keygen` との相互運用、Wycheproof で確認した。
 - 結果: 依存元 9 リポジトリが採用し、`version-control` の巡回では「対策済み(差し替え)」と表示される。
-- ただし第三者監査なし・命令列レベルの定数時間確認なし。上流 `rsa` に修正版が出たらそちらへ戻す前提の**つなぎ**。
+- **位置づけ: つなぎではなく、上流 `rsa` より攻撃面を小さく設計した恒久的な実装。** 上流との違い(確認済みの事実): ① PKCS#1 v1.5 の復号を持たないので Bleichenbacher/Marvin 型の復号オラクルが構造上ない ② 乱数を渡さない API でも必ずブラインディング(上流は無効のまま) ③ CRT の結果を m^e で検算し、不一致なら値を返さない(フォールト攻撃対策) ④ OAEP の検査は分岐なしのマスク演算で、失敗は 1 種類のエラー ⑤ 署名検証は再構成して比較(解析しない)。ただし第三者監査と命令列レベルの定数時間確認は未実施で、「定数時間」「監査済み」とは書かない。上流に修正版が出ても戻さず、こちらを保守する。
 
 **English.**
 - The Rust `rsa` crate has a weakness, **RUSTSEC-2023-0071 (the Marvin Attack)**: by measuring tiny timing differences, an attacker may learn a secret key. **There is no fixed version upstream**, so updating does not help.
@@ -142,5 +142,5 @@ This file lists the **promises and rules** for `rsa-rs`. How it works and how to
 - So we wrote **only the parts those libraries really call**, following RFC 8017, and swapped them in with `[patch.crates-io]` (`compat-0.9` / `compat-0.10`). We left out PKCS#1 v1.5 encryption and decryption on purpose, because that is the door the attack uses. Every private-key calculation is blinded with a fresh random number, and the result is double-checked.
 - We checked it with OpenSSL known answers, `ssh-keygen` interop and Wycheproof test vectors.
 - Result: nine dependent projects use it, and the `version-control` patrol shows the issue as "mitigated (replaced)".
-- But no outside expert has audited it, and nobody has reviewed the machine code for constant time. It is a **bridge**: when upstream `rsa` ships a fix, we plan to go back to it.
+- **Role: not a stopgap. It is a lasting implementation designed with a smaller attack surface than upstream `rsa`.** Checked differences: (1) no PKCS#1 v1.5 decryption, so there is no Bleichenbacher/Marvin-style decryption oracle at all; (2) blinding is always on, even when the caller gives no random source (upstream leaves it off); (3) the CRT result is double-checked with m^e, and nothing is returned on a mismatch (stops fault attacks); (4) OAEP checks use branch-free masks and one single error kind; (5) signatures are checked by rebuilding and comparing, never by parsing. Still, no third-party audit and no machine-code constant-time review have been done, so we do not call it "constant-time" or "audited". We will keep maintaining this code even if upstream ships a fix.
 
