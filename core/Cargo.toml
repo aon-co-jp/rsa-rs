@@ -16,7 +16,9 @@ zeroize = "1"
 getrandom = { version = "0.3", optional = true }
 
 [features]
-default = ["os-rng"]
+default = ["os-rng", "std"]
+# ブラインド値の使い回し (Mutex が要る)。無効なら毎回新しく作る。
+std = []
 os-rng = ["dep:getrandom"]
 
 [dev-dependencies]

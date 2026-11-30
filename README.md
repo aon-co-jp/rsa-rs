@@ -308,3 +308,27 @@ Missing on purpose or for now: PSS signatures, PKCS#1 v1.5 *encryption* (this on
 - Result: nine dependent projects use it, and the `version-control` patrol shows the issue as "mitigated (replaced)".
 - **Role: not a stopgap. It is a lasting implementation designed with a smaller attack surface than upstream `rsa`.** Checked differences: (1) no PKCS#1 v1.5 decryption, so there is no Bleichenbacher/Marvin-style decryption oracle at all; (2) blinding is always on, even when the caller gives no random source (upstream leaves it off); (3) the CRT result is double-checked with m^e, and nothing is returned on a mismatch (stops fault attacks); (4) OAEP checks use branch-free masks and one single error kind; (5) signatures are checked by rebuilding and comparing, never by parsing. Still, no third-party audit and no machine-code constant-time review have been done, so we do not call it "constant-time" or "audited". We will keep maintaining this code even if upstream ships a fix.
 
+
+## 高速化と保守性 / Speed and low maintenance (2026-11-30)
+
+**日本語.**
+- **計測(WSL2・RSA-2048・release、`scripts/speed.sh`)**: 署名 2.91 ms → **2.18〜2.27 ms**(343 → 約 450 回/秒)、検証 114 µs → **55〜58 µs**(約 2 倍)。同じ機械の OpenSSL 3 は署名 0.99 ms・検証 28 µs で、まだ約 2 倍遅い。
+- **何を変えたか**:
+  1. 公開指数 e(65537)のべき乗を、窓表方式から素直な二乗乗算(二乗 16 回 + 乗算 1 回)に変更。指数は公開値なので、時間が e に依存しても秘密は漏れない。検証・結果検算・ブラインドに効く。
+  2. ブラインドの組 (rᵉ, r⁻¹) を OpenSSL の BN_BLINDING と同じ方式で使い回す(使うたびに両方を二乗、32 回で作り直し)。重い逆元計算(約 0.5 ms)が 32 回に 1 回になる。取り出し中は空になるので、並行する呼び出しが同じ値を使うことはない。`std` 機能(既定で有効、`compat-0.10` でも有効)が必要で、無効なら従来どおり毎回作る。
+- **残りの遅さの理由**: 時間の 9 割以上は CRT の 1024 ビットべき乗 2 回(各約 1 ms)で、これは `crypto-bigint` の定数時間べき乗の速さ。固定長 `Uint` に替えても速くならないことを実測した。自前の多倍長演算に替えれば速くなりうるが、定数時間性を自分で保証することになり、安全性の根拠が弱くなるので行わない。
+- **確認**: 既知回答(OpenSSL とバイト一致)、使い回しの作り直しをまたいで 100 回署名しても毎回一致、4 スレッド同時署名でも一致、Wycheproof、`ssh-keygen`・`openssl` 相互運用、`ssh-key` 自身のテスト、すべて pass。
+- **時間計測の修正**: 使い回しを入れると、交互に測る従来の試験で A/A(同じ種類の入力同士)でも |t| が 3〜5 になった。入力ではなく測り方(順番と使い回し周期の噛み合い)が原因だったので、先攻を毎回ランダムに決める方式に直した。直した後は有効・無効とも |t| はおおむね 2 以下。これは差が見えなかったという意味で、定数時間の証明ではない(命令列の確認は未実施のまま)。
+- **保守を少なくする設計**: 依存は `crypto-bigint`・`crypto-primes`・`rand_core`・`zeroize`・`getrandom` だけ。互換層が上流の版の違いを吸収するので、コアは依存元の版上げで変わりにくい。実装範囲を「実際に呼ばれる API」に絞っているので、追従すべき API も少ない。
+- **未了**: 依存元はタグ `v0.1.0` を参照しているため、この高速化はタグを切るまで届かない(タグ・リリースは持ち主の判断)。
+
+**English.**
+- **Measured (WSL2, RSA-2048, release, `scripts/speed.sh`)**: signing went from 2.91 ms to **2.18–2.27 ms** (343 → about 450 per second), and verifying went from 114 µs to **55–58 µs** (about twice as fast). OpenSSL 3 on the same machine signs in 0.99 ms and verifies in 28 µs, so we are still about 2× slower.
+- **What changed**:
+  1. Raising to the public exponent e (65537) now uses plain square-and-multiply (16 squarings and 1 multiply) instead of a window table. The exponent is public, so timing that depends on e leaks no secret. This speeds up verifying, the double-check and blinding.
+  2. The blinding pair (rᵉ, r⁻¹) is reused the same way OpenSSL's BN_BLINDING does it: both are squared after each use, and the pair is rebuilt every 32 uses. So the slow inverse (about 0.5 ms) runs once per 32 calls. While a pair is in use the slot is empty, so two calls running at the same time never share a value. This needs the `std` feature (on by default, and on in `compat-0.10`). Without it, a new pair is made every time, as before.
+- **Why the rest is still slow**: over 90% of the time is the two 1024-bit powers in CRT (about 1 ms each). That is the speed of `crypto-bigint`'s constant-time power. We measured that switching to fixed-size `Uint` does not make it faster. Our own big-number code could be faster, but then we would have to prove constant time ourselves, which would weaken the safety story, so we do not do it.
+- **Checked**: known answers (byte-identical with OpenSSL), 100 signatures in a row across several pair rebuilds all identical, 4 threads signing at once all identical, Wycheproof, `ssh-keygen` and `openssl` interop, and `ssh-key`'s own tests. All pass.
+- **Timing test fix**: with reuse on, the old alternating test showed |t| of 3–5 even in an A/A run (the same kind of input on both sides). The cause was the measuring order lining up with the reuse cycle, not the input. The test now picks which side goes first at random each round. After the fix, |t| is about 2 or less with reuse on or off. That only means no difference was seen; it is not a proof of constant time (machine-code review is still not done).
+- **Built for low maintenance**: the only dependencies are `crypto-bigint`, `crypto-primes`, `rand_core`, `zeroize` and `getrandom`. The compat layers absorb upstream version changes, so the core rarely needs to change when dependents update. Because we only build the APIs that are really called, there is little to keep up with.
+- **Not done yet**: dependents point at tag `v0.1.0`, so they will not get this speed-up until a new tag is made (tags and releases are the owner's decision).
