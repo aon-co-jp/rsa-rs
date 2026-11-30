@@ -61,8 +61,12 @@ fn crop(mut x: Vec<f64>, keep: f64) -> Vec<f64> {
 fn run(name: &str, n: usize, mut f0: impl FnMut(), mut f1: impl FnMut()) {
     let (mut t0, mut t1) = (Vec::with_capacity(n), Vec::with_capacity(n));
     for i in 0..n {
-        // 順序バイアスを避けるため交互に先攻を入れ替える
-        for which in if i % 2 == 0 { [0, 1] } else { [1, 0] } {
+        // 順序バイアスを避けるため先攻を毎回ランダムに決める (決まった交互だと、ブラインド値の
+        // 使い回し周期と噛み合って A/A でも差が出た: 2026-11-30)
+        let _ = i;
+        let mut coin = [0u8; 1];
+        getrandom::fill(&mut coin).unwrap();
+        for which in if coin[0] & 1 == 0 { [0, 1] } else { [1, 0] } {
             let s = Instant::now();
             if which == 0 {
                 f0()
@@ -132,6 +136,31 @@ fn timing_rsadp_fixed_vs_random_input() {
             getrandom::fill(&mut b).unwrap();
             let c = BoxedUint::from_be_slice(&b, prec).unwrap();
             let _ = black_box(k.rsadp(&mut OsFill, black_box(&c)));
+        },
+    );
+}
+
+/// A/A 試験: 両方の組に同じ種類の入力 (毎回ランダムな c) を入れる。ここで |t| が大きく出るなら、
+/// 差は入力ではなく測り方 (順序・キャッシュの周期) から来ている。
+#[test]
+#[ignore]
+fn timing_rsadp_aa_null() {
+    let k = key();
+    let prec = k.public().n().bits_precision();
+    let rnd = || {
+        let mut b = [0u8; 255];
+        getrandom::fill(&mut b).unwrap();
+        BoxedUint::from_be_slice(&b, prec).unwrap()
+    };
+    let (a, b) = (rnd(), rnd());
+    run(
+        "RSADP A/A (two random c, same kind)",
+        600,
+        || {
+            let _ = black_box(k.rsadp(&mut OsFill, black_box(&a)));
+        },
+        || {
+            let _ = black_box(k.rsadp(&mut OsFill, black_box(&b)));
         },
     );
 }

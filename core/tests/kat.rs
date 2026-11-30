@@ -300,3 +300,61 @@ fn hex_uint(s: &str) -> BoxedUint {
     };
     BoxedUint::from_be_slice_vartime(&hex::decode(s).unwrap())
 }
+
+/// 速度の目安 (release で `--ignored speed -- --nocapture`)。合否は判定しない。
+#[test]
+#[ignore]
+fn speed() {
+    use std::time::Instant;
+    let key = load_key(2048);
+    let hashed = H("sha256").hash(&[b"speed"]);
+    let prefix = pkcs1v15::digest_info_prefix(oid("sha256"), 32);
+    let sig = pkcs1v15::sign(&key, &mut OsFill, &prefix, &hashed).unwrap();
+    let n = 200;
+    let t = Instant::now();
+    for _ in 0..n {
+        pkcs1v15::sign(&key, &mut OsFill, &prefix, &hashed).unwrap();
+    }
+    let s = t.elapsed().as_secs_f64() / n as f64;
+    let t = Instant::now();
+    for _ in 0..n * 10 {
+        pkcs1v15::verify(key.public(), &prefix, &hashed, &sig).unwrap();
+    }
+    let v = t.elapsed().as_secs_f64() / (n * 10) as f64;
+    println!("RSA-2048 sign {:.3} ms ({:.0}/s), verify {:.1} us ({:.0}/s)", s * 1e3, 1.0 / s, v * 1e6, 1.0 / v);
+}
+
+/// ブラインドの使い回し (32 回ごとに作り直し) をまたいでも、署名が毎回 OpenSSL とバイト一致すること。
+#[test]
+fn blinding_reuse_keeps_results_exact() {
+    let key = load_key(2048);
+    let hashed = H("sha256").hash(&[&fx("msg.bin")]);
+    let prefix = pkcs1v15::digest_info_prefix(oid("sha256"), 32);
+    let want = fx("sig2048_sha256.bin");
+    for i in 0..100 {
+        let s = pkcs1v15::sign(&key, &mut OsFill, &prefix, &hashed).unwrap();
+        assert_eq!(s, want, "iteration {i}");
+    }
+    // 複製した鍵 (空のキャッシュから始まる) でも同じ。
+    let k2 = key.clone();
+    assert_eq!(pkcs1v15::sign(&k2, &mut OsFill, &prefix, &hashed).unwrap(), want);
+}
+
+/// 複数スレッドから同じ鍵で同時に署名しても結果が正しいこと (取り出し中は空になる設計の確認)。
+#[test]
+fn concurrent_signing_is_exact() {
+    let key = std::sync::Arc::new(load_key(2048));
+    let hashed = H("sha256").hash(&[&fx("msg.bin")]);
+    let prefix = pkcs1v15::digest_info_prefix(oid("sha256"), 32);
+    let want = fx("sig2048_sha256.bin");
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            let (key, hashed, prefix, want) = (key.clone(), hashed.clone(), prefix.clone(), want.clone());
+            s.spawn(move || {
+                for _ in 0..40 {
+                    assert_eq!(pkcs1v15::sign(&key, &mut OsFill, &prefix, &hashed).unwrap(), want);
+                }
+            });
+        }
+    });
+}

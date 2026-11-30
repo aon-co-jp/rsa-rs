@@ -26,7 +26,7 @@ serde = []
 sha2 = ["dep:sha2"]
 
 [dependencies]
-rsa-rs-core = { path = "../core", default-features = false, features = ["os-rng"] }
+rsa-rs-core = { path = "../core", default-features = false, features = ["os-rng", "std"] }
 const-oid = { version = "0.10", default-features = false }
 crypto-bigint = { version = ">=0.7.10, <0.8", default-features = false, features = ["zeroize", "alloc"] }
 digest = { version = "0.11", default-features = false, features = ["alloc", "oid"] }

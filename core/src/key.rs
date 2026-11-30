@@ -106,8 +106,7 @@ impl PublicKey {
     }
 
     fn pow_e(&self, m: &BoxedUint) -> BoxedUint {
-        let m = BoxedMontyForm::new(m.clone(), &self.n_params);
-        m.pow_bounded_exp(&self.e, self.e.bits_vartime()).retrieve()
+        pow_public(&BoxedMontyForm::new(m.clone(), &self.n_params), &self.e).retrieve()
     }
 
     /// 署名値などのバイト列を n と同じ精度の整数にする (長さが k を超えるなら `None`)。
@@ -150,6 +149,7 @@ pub struct PrivateKey {
     qinv: BoxedMontyForm,
     p_params: BoxedMontyParams,
     q_params: BoxedMontyParams,
+    blind: BlindCache,
 }
 
 impl Drop for PrivateKey {
@@ -287,6 +287,7 @@ impl PrivateKey {
             qinv,
             p_params,
             q_params,
+            blind: BlindCache::default(),
         })
     }
 
@@ -343,20 +344,11 @@ impl PrivateKey {
             return Err(Error::Decryption);
         }
 
-        // ブラインド値 r (n と互換な逆元を持つもの) を選ぶ。
-        let (r, r_inv) = loop {
-            let r = random_below(rng, n)?;
-            if bool::from(r.is_zero()) {
-                continue;
-            }
-            let rm = BoxedMontyForm::new(r, n_params);
-            if let Some(inv) = Option::<BoxedMontyForm>::from(rm.invert()) {
-                break (rm, inv);
-            }
-        };
+        // ブラインドの組 (r^e, r^-1)。キャッシュがあれば二乗して使い回し、なければ新しく作る。
+        let (re, r_inv, left) = self.blind.take_or(|| self.fresh_blind(rng))?;
         // c' = c · r^e mod n
-        let re = r.pow_bounded_exp(&self.public.e, self.public.e.bits_vartime());
         let cb = BoxedMontyForm::new(c.clone(), n_params).mul(&re).retrieve();
+        self.blind.put(&re, &r_inv, left);
 
         let mb = self.crt(&cb)?;
 
@@ -367,6 +359,21 @@ impl PrivateKey {
 
         // アンブラインド: m = m' · r^-1 mod n
         Ok(BoxedMontyForm::new(mb, n_params).mul(&r_inv).retrieve())
+    }
+
+    /// 新しいブラインドの組 (r^e mod n, r^-1 mod n) を乱数から作る (逆元計算があるので重い)。
+    fn fresh_blind(&self, rng: &mut dyn FillBytes) -> Result<(BoxedMontyForm, BoxedMontyForm)> {
+        let n = &self.public.n;
+        loop {
+            let r = random_below(rng, n)?;
+            if bool::from(r.is_zero()) {
+                continue;
+            }
+            let rm = BoxedMontyForm::new(r, &self.public.n_params);
+            if let Some(inv) = Option::<BoxedMontyForm>::from(rm.invert()) {
+                return Ok((pow_public(&rm, &self.public.e), inv));
+            }
+        }
     }
 
     /// CRT (Garner): 入力 c' を c'^d mod n に写す。
@@ -474,5 +481,68 @@ mod tests {
             .dq
             .wrapping_add(&BoxedUint::from_be_slice(&[2], bad.dq.bits_precision()).unwrap());
         assert_eq!(bad.rsadp(&mut OsFill, &c), Err(Error::Internal));
+    }
+}
+
+/// 公開指数による左から右の二乗乗算。指数 `e` は公開値なので、実行時間が `e` のビットに依存しても秘密は漏れない
+/// (底の値には依存しない: 各ステップの演算は底によらず同じ)。e = 65537 なら二乗 16 回 + 乗算 1 回で、
+/// 窓表を作る `pow_bounded_exp` より大幅に速い。
+fn pow_public(base: &BoxedMontyForm, e: &BoxedUint) -> BoxedMontyForm {
+    let bits = e.bits_vartime();
+    if bits == 0 {
+        return BoxedMontyForm::one(base.params());
+    }
+    let mut acc = base.clone();
+    for i in (0..bits - 1).rev() {
+        acc = acc.square();
+        if e.bit_vartime(i) {
+            acc = acc.mul(base);
+        }
+    }
+    acc
+}
+
+
+/// ブラインドの組を作り直すまでの使い回し回数 (OpenSSL の BN_BLINDING と同じ 32)。
+const BLIND_REUSE: u32 = 32;
+
+/// ブラインドの組 (r^e, r^-1) の使い回し。使うたびに両方を二乗する ((r^2)^e と (r^2)^-1 になる) ので、
+/// 同じ値を二度使うことはない。取り出し中は空になるため、並行する呼び出しは新しい組を作る。
+/// 逆元の計算 (約 0.5 ms / 2048 ビット) を 32 回に 1 回に減らす。
+#[derive(Default)]
+struct BlindCache {
+    #[cfg(feature = "std")]
+    slot: std::sync::Mutex<Option<(BoxedMontyForm, BoxedMontyForm, u32)>>,
+}
+
+impl Clone for BlindCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl BlindCache {
+    fn take_or(
+        &self,
+        fresh: impl FnOnce() -> Result<(BoxedMontyForm, BoxedMontyForm)>,
+    ) -> Result<(BoxedMontyForm, BoxedMontyForm, u32)> {
+        #[cfg(feature = "std")]
+        if let Ok(mut g) = self.slot.lock() {
+            if let Some(e) = g.take() {
+                if e.2 > 0 {
+                    return Ok(e);
+                }
+            }
+        }
+        let (re, ri) = fresh()?;
+        Ok((re, ri, BLIND_REUSE))
+    }
+
+    #[allow(unused_variables)]
+    fn put(&self, re: &BoxedMontyForm, ri: &BoxedMontyForm, left: u32) {
+        #[cfg(feature = "std")]
+        if let Ok(mut g) = self.slot.lock() {
+            *g = Some((re.square(), ri.square(), left - 1));
+        }
     }
 }
